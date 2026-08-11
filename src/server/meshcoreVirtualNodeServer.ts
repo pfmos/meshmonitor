@@ -103,6 +103,15 @@ export interface MeshCoreVirtualNodeManager {
     telemetryModeEnv: number;
     advLocPolicy: number;
   }): Promise<boolean>;
+  /**
+   * Write a contact's raw flags byte through to the physical node (bit 0 =
+   * favourite, upper bits = telemetry permissions), mirroring the result into
+   * MeshMonitor's own state. Returns false when the node refused or the contact
+   * is unknown to it.
+   */
+  setContactFlags(publicKey: string, flags: number, lastMod?: number): Promise<boolean>;
+  /** Remove a contact from the physical node's contact list. */
+  removeContact(publicKey: string): Promise<boolean>;
   /** Broadcast a self-advertisement from the physical node (flood). */
   sendAdvert(): Promise<boolean>;
   /**
@@ -524,6 +533,12 @@ export class MeshCoreVirtualNodeServer extends EventEmitter {
           break;
         case CommandCodes.GetContacts:
           this.handleGetContacts(clientId);
+          break;
+        case CommandCodes.AddUpdateContact:
+          void this.handleAddUpdateContact(clientId, command);
+          break;
+        case CommandCodes.RemoveContact:
+          void this.handleRemoveContact(clientId, command);
           break;
         case CommandCodes.GetChannel:
           void this.handleGetChannel(clientId, command.channelIdx ?? 0);
@@ -1140,12 +1155,22 @@ export class MeshCoreVirtualNodeServer extends EventEmitter {
     let mostRecentLastMod = 0;
     for (const c of contacts) {
       const lastAdvert = toEpochSeconds(c.lastAdvert ?? c.lastSeen);
-      const lastMod = toEpochSeconds(c.lastSeen ?? c.lastAdvert);
+      // The device's own `lastmod`, which advances on any change to the contact
+      // record. Deriving it from `lastSeen`/`lastAdvert` (the old behaviour) meant
+      // it never moved when only the flags changed, so an app treated its cached
+      // contact list as current and a favourite toggle stayed invisible until it
+      // reconnected. `lastSeen` is also milliseconds, which made the watermark
+      // wrong outright. Falls back only until the first contact sync.
+      const lastMod = c.lastMod ?? toEpochSeconds(c.lastSeen ?? c.lastAdvert);
       mostRecentLastMod = Math.max(mostRecentLastMod, lastMod);
       this.send(clientId, encodeContact({
         publicKey: pubKeyHexToBytes(c.publicKey),
         type: c.advType ?? 1,
-        flags: 0,
+        // Real flags from the device: bit 0 favourite, upper bits telemetry
+        // permissions. Reporting a hardcoded 0 here made every contact look
+        // un-favourited to the app and erased its permission bits on any
+        // round-trip. 0 remains the fallback until the first contact sync.
+        flags: c.flags ?? 0,
         // OUT_PATH_UNKNOWN (-1) when no cached route, else the hop count.
         outPathLen: c.pathLen == null ? -1 : c.pathLen,
         outPath: c.outPath ? hexToBytes(c.outPath) : Buffer.alloc(0),
@@ -1158,6 +1183,82 @@ export class MeshCoreVirtualNodeServer extends EventEmitter {
     }
     this.send(clientId, encodeEndOfContacts(mostRecentLastMod));
     logger.debug(`[MeshCore VN ${this.sourceId}] ▶ ${contacts.length} contacts to ${clientId}`);
+  }
+
+  /**
+   * AddUpdateContact(9) → write the contact's flags byte through to the physical
+   * node, reply Ok. This is how the MeshCore app favourites/unfavourites a
+   * contact: it re-sends the whole contact record with bit 0 of `flags` toggled.
+   *
+   * NOT gated on `allowAdminCommands`. Favouriting a contact is an ordinary
+   * messaging-app operation with no effect on the node's configuration or the
+   * air — putting it behind the admin toggle would mean the single most common
+   * contact action stayed broken unless the operator enabled a far broader
+   * permission. It IS refused in receive-only mode, since writing the contact
+   * record mutates device state.
+   *
+   * Only the flags byte is applied. The app also sends name/path/location, but
+   * those mirror what the device already told it, and honouring them would let a
+   * stale client overwrite a route or advert name that changed since its last
+   * sync. `RESET_PATH`/`SHARE_CONTACT` remain the paths for those.
+   */
+  private async handleAddUpdateContact(clientId: string, cmd: ParsedCommand): Promise<void> {
+    if (this.refuseIfReceiveOnly(clientId, 'AddUpdateContact')) return;
+    const key = cmd.publicKey?.toString('hex');
+    if (!key || cmd.contactFlags === undefined) {
+      logger.warn(`[MeshCore VN ${this.sourceId}] malformed AddUpdateContact from ${clientId}`);
+      this.send(clientId, encodeErr(ErrorCodes.IllegalArg));
+      return;
+    }
+    try {
+      const ok = await this.options.manager.setContactFlags(key, cmd.contactFlags, cmd.contactLastMod);
+      if (ok) {
+        logger.debug(
+          `[MeshCore VN ${this.sourceId}] ▶ contact ${key.substring(0, 12)}… flags=0x${cmd.contactFlags.toString(16)} ` +
+            `(favourite=${(cmd.contactFlags & 0x01) !== 0}) from ${clientId}`,
+        );
+        this.send(clientId, encodeOk());
+      } else {
+        // The node knows nothing about this contact (or refused the write).
+        this.send(clientId, encodeErr(ErrorCodes.NotFound));
+      }
+    } catch (err) {
+      logger.error(`[MeshCore VN ${this.sourceId}] AddUpdateContact from ${clientId} threw: ${(err as Error).message}`);
+      this.send(clientId, encodeErr(ErrorCodes.BadState));
+    }
+  }
+
+  /**
+   * RemoveContact(15) → delete the contact from the physical node, reply Ok.
+   *
+   * Gated on `allowAdminCommands`, unlike AddUpdateContact: this destroys state
+   * on the shared physical node for every other client and cannot be undone
+   * without the contact re-advertising.
+   */
+  private async handleRemoveContact(clientId: string, cmd: ParsedCommand): Promise<void> {
+    if (this.refuseIfReceiveOnly(clientId, 'RemoveContact')) return;
+    if (!this.allowAdminCommands) {
+      logger.debug(`[MeshCore VN ${this.sourceId}] RemoveContact blocked from ${clientId} (allowAdminCommands off)`);
+      this.send(clientId, encodeErr(ErrorCodes.UnsupportedCmd));
+      return;
+    }
+    const key = cmd.publicKey?.toString('hex');
+    if (!key) {
+      this.send(clientId, encodeErr(ErrorCodes.IllegalArg));
+      return;
+    }
+    try {
+      const ok = await this.options.manager.removeContact(key);
+      if (ok) {
+        logger.info(`[MeshCore VN ${this.sourceId}] ▶ removed contact ${key.substring(0, 12)}… at ${clientId}'s request`);
+        this.send(clientId, encodeOk());
+      } else {
+        this.send(clientId, encodeErr(ErrorCodes.NotFound));
+      }
+    } catch (err) {
+      logger.error(`[MeshCore VN ${this.sourceId}] RemoveContact from ${clientId} threw: ${(err as Error).message}`);
+      this.send(clientId, encodeErr(ErrorCodes.BadState));
+    }
   }
 
   /** GetChannel(idx) → ChannelInfo from the synced channel list, or Err(NotFound). */

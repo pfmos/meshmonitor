@@ -81,6 +81,9 @@ class FakeManager extends EventEmitter implements MeshCoreVirtualNodeManager {
   setCoordsMock = vi.fn().mockResolvedValue(true);
   setChannelMock = vi.fn().mockResolvedValue(undefined);
   setOtherParamsMock = vi.fn().mockResolvedValue(true);
+  // Contact-mutation mocks (favourites / contact flags).
+  setContactFlagsMock = vi.fn().mockResolvedValue(true);
+  removeContactMock = vi.fn().mockResolvedValue(true);
   sendAdvertMock = vi.fn().mockResolvedValue(true);
   // 128-char hex — the 64 raw bytes a real node returns for ExportPrivateKey(23).
   exportPrivateKeyMock = vi.fn().mockResolvedValue('ab'.repeat(64));
@@ -135,6 +138,10 @@ class FakeManager extends EventEmitter implements MeshCoreVirtualNodeManager {
   }) {
     return this.setOtherParamsMock(params) as Promise<boolean>;
   }
+  setContactFlags(publicKey: string, flags: number, lastMod?: number) {
+    return this.setContactFlagsMock(publicKey, flags, lastMod) as Promise<boolean>;
+  }
+  removeContact(publicKey: string) { return this.removeContactMock(publicKey) as Promise<boolean>; }
   sendAdvert() { return this.sendAdvertMock() as Promise<boolean>; }
   exportPrivateKey() { return this.exportPrivateKeyMock() as Promise<string | null>; }
   loginToNode(publicKey: string, password: string) {
@@ -1907,5 +1914,200 @@ describe('MeshCoreVirtualNodeServer — receive-only mode (#4547)', () => {
     const advertRes = await client.request(advertFrame);
     expect(advertRes[0]).toBe(ResponseCodes.Err);
     expect(advertRes[1]).toBe(ErrorCodes.BadState);
+  });
+});
+
+// ── Contact flags / favourites ──
+//
+// The MeshCore app favourites a contact by re-sending its whole record via
+// AddUpdateContact(9) with bit 0 of the flags byte toggled. The VN neither
+// dispatched that command nor reported real flags (it sent a hardcoded 0), so
+// through the Virtual Node every contact looked un-favourited and favouriting
+// was impossible — while the same app talking straight to the radio worked.
+//
+// Flag semantics come from the firmware (MyMesh.cpp): bit 0 is 'favourite' and
+// the upper bits are per-contact telemetry permissions read as `flags >> 1`.
+describe('MeshCoreVirtualNodeServer — contact flags / favourites', () => {
+  let server: MeshCoreVirtualNodeServer;
+  let client: TestClient;
+  let manager: FakeManager;
+
+  const CONTACT_KEY = 'b1'.repeat(32); // matches SAMPLE_CONTACTS
+  const CONTACT_KEY_BYTES = Buffer.from(CONTACT_KEY, 'hex');
+
+  /** Full 136-byte AddUpdateContact frame, as the app sends it. */
+  function addUpdateFrame(pubKey: Buffer, flags: number, name = 'Repeater North'): number[] {
+    const body = Buffer.alloc(135); // everything after the code byte
+    pubKey.copy(body, 0, 0, 32);
+    body[32] = 2;      // type
+    body[33] = flags;  // flags
+    body[34] = 0;      // outPathLen
+    // 35..98 outPath (zeroed), 99..130 advName, 131..134 lastAdvert
+    body.write(name, 99, 32, 'utf8');
+    body.writeUInt32LE(1_750_000_000, 131);
+    return [CommandCodes.AddUpdateContact, ...body];
+  }
+
+  const removeFrame = (pubKey: Buffer): number[] => [CommandCodes.RemoveContact, ...pubKey];
+
+  async function start(opts: { allowAdminCommands?: boolean; contacts?: MeshCoreContact[] } = {}): Promise<void> {
+    manager = new FakeManager(LOCAL_NODE, opts.contacts ?? SAMPLE_CONTACTS);
+    server = new MeshCoreVirtualNodeServer({
+      port: 0,
+      manager,
+      allowAdminCommands: opts.allowAdminCommands ?? false,
+      databaseService: CHANNELS_DB,
+    });
+    await server.start();
+    client = new TestClient();
+    await client.connect(server.getListeningPort()!);
+  }
+
+  /** GetContacts → [ContactsStart, Contact, EndOfContacts]. Waiters first, then send. */
+  async function getContactFrames(): Promise<Buffer[]> {
+    const frames = client.expectFrames(3);
+    client.send([CommandCodes.GetContacts]);
+    return frames;
+  }
+
+  afterEach(async () => {
+    client?.close();
+    await server?.stop();
+  });
+
+  it('reports the real contact flags byte in GetContacts, not a hardcoded 0', async () => {
+    // 0x0f = favourite (bit 0) + all three telemetry-permission bits.
+    await start({ contacts: [{ ...SAMPLE_CONTACTS[0], flags: 0x0f }] });
+    const [, contact] = await getContactFrames();
+    expect(contact[0]).toBe(ResponseCodes.Contact);
+    expect(contact[34]).toBe(0x0f); // code(1) + pubkey(32) + type(1) → flags at 34
+  });
+
+  it('falls back to flags 0 for a contact synced before the device reported them', async () => {
+    await start({ contacts: [{ ...SAMPLE_CONTACTS[0], flags: undefined }] });
+    const [, contact] = await getContactFrames();
+    expect(contact[34]).toBe(0);
+  });
+
+  // The app uses lastMod (and the EndOfContacts watermark) to decide whether its
+  // cached contact list is stale. Deriving it from lastSeen meant it never moved
+  // when only the flags changed, so a favourite stayed invisible until the app
+  // reconnected — and lastSeen is milliseconds, so the value was wrong anyway.
+  it('reports the device lastMod for a contact, not a value derived from lastSeen', async () => {
+    const deviceLastMod = 1_786_491_303;
+    await start({
+      contacts: [{ ...SAMPLE_CONTACTS[0], flags: 0x0f, lastMod: deviceLastMod, lastSeen: 1_750_000_500_000 }],
+    });
+    const [, contact, end] = await getContactFrames();
+    expect(contact.readUInt32LE(144)).toBe(deviceLastMod);
+    // EndOfContacts carries the newest lastMod as the app's sync watermark.
+    expect(end[0]).toBe(ResponseCodes.EndOfContacts);
+    expect(end.readUInt32LE(1)).toBe(deviceLastMod);
+  });
+
+  it('still derives lastMod from lastSeen until the first device sync provides one', async () => {
+    await start({ contacts: [{ ...SAMPLE_CONTACTS[0], lastMod: undefined, lastSeen: 1_750_000_500_000 }] });
+    const [, contact] = await getContactFrames();
+    expect(contact.readUInt32LE(144)).toBe(1_750_000_500); // ms → s, not the raw ms value
+  });
+
+  it('forwards the app-supplied lastMod when the optional tail is present', async () => {
+    await start();
+    const appLastMod = 1_786_500_000;
+    const frame = addUpdateFrame(CONTACT_KEY_BYTES, 0x01);
+    // Append the optional [advLat:4][advLon:4][lastMod:4] tail.
+    const tail = Buffer.alloc(12);
+    tail.writeUInt32LE(appLastMod, 8);
+    const res = await client.request([...frame, ...tail]);
+    expect(res[0]).toBe(ResponseCodes.Ok);
+    expect(manager.setContactFlagsMock).toHaveBeenCalledWith(CONTACT_KEY, 0x01, appLastMod);
+  });
+
+  it('favourites a contact via AddUpdateContact WITHOUT allowAdminCommands', async () => {
+    await start({ allowAdminCommands: false });
+    const res = await client.request(addUpdateFrame(CONTACT_KEY_BYTES, 0x01));
+    expect(res[0]).toBe(ResponseCodes.Ok);
+    expect(manager.setContactFlagsMock).toHaveBeenCalledWith(CONTACT_KEY, 0x01, undefined);
+  });
+
+  it('unfavourites by clearing bit 0', async () => {
+    await start();
+    const res = await client.request(addUpdateFrame(CONTACT_KEY_BYTES, 0x00));
+    expect(res[0]).toBe(ResponseCodes.Ok);
+    expect(manager.setContactFlagsMock).toHaveBeenCalledWith(CONTACT_KEY, 0x00, undefined);
+  });
+
+  // The whole byte is forwarded, never rebuilt from a boolean — otherwise
+  // favouriting a contact would silently clear its telemetry permissions.
+  it('passes the whole flags byte through, preserving telemetry-permission bits', async () => {
+    await start();
+    const res = await client.request(addUpdateFrame(CONTACT_KEY_BYTES, 0x0f));
+    expect(res[0]).toBe(ResponseCodes.Ok);
+    expect(manager.setContactFlagsMock).toHaveBeenCalledWith(CONTACT_KEY, 0x0f, undefined);
+  });
+
+  it('replies Err(NotFound) when the node does not know the contact', async () => {
+    await start();
+    manager.setContactFlagsMock.mockResolvedValueOnce(false);
+    const res = await client.request(addUpdateFrame(Buffer.alloc(32, 0xcd), 0x01));
+    expect(res[0]).toBe(ResponseCodes.Err);
+    expect(res[1]).toBe(ErrorCodes.NotFound);
+  });
+
+  it('replies Err(IllegalArg) on a truncated AddUpdateContact, without touching the node', async () => {
+    await start();
+    const res = await client.request([CommandCodes.AddUpdateContact, 0x00, 0x01]);
+    expect(res[0]).toBe(ResponseCodes.Err);
+    expect(res[1]).toBe(ErrorCodes.IllegalArg);
+    expect(manager.setContactFlagsMock).not.toHaveBeenCalled();
+  });
+
+  it('replies Err(BadState) when the manager throws', async () => {
+    await start();
+    manager.setContactFlagsMock.mockRejectedValueOnce(new Error('serial died'));
+    const res = await client.request(addUpdateFrame(CONTACT_KEY_BYTES, 0x01));
+    expect(res[0]).toBe(ResponseCodes.Err);
+    expect(res[1]).toBe(ErrorCodes.BadState);
+  });
+
+  it('refuses AddUpdateContact in receive-only mode (it mutates device state)', async () => {
+    await start();
+    manager.receiveOnlyMock.mockReturnValue(true);
+    const res = await client.request(addUpdateFrame(CONTACT_KEY_BYTES, 0x01));
+    expect(res[0]).toBe(ResponseCodes.Err);
+    expect(manager.setContactFlagsMock).not.toHaveBeenCalled();
+  });
+
+  // RemoveContact IS admin-gated: unlike a favourite, it destroys shared state
+  // on the physical node for every other client.
+  it('blocks RemoveContact with Err(UnsupportedCmd) when allowAdminCommands is off', async () => {
+    await start({ allowAdminCommands: false });
+    const res = await client.request(removeFrame(CONTACT_KEY_BYTES));
+    expect(res[0]).toBe(ResponseCodes.Err);
+    expect(res[1]).toBe(ErrorCodes.UnsupportedCmd);
+    expect(manager.removeContactMock).not.toHaveBeenCalled();
+  });
+
+  it('removes a contact when allowAdminCommands is on', async () => {
+    await start({ allowAdminCommands: true });
+    const res = await client.request(removeFrame(CONTACT_KEY_BYTES));
+    expect(res[0]).toBe(ResponseCodes.Ok);
+    expect(manager.removeContactMock).toHaveBeenCalledWith(CONTACT_KEY);
+  });
+
+  it('replies Err(NotFound) when removing a contact the node does not have', async () => {
+    await start({ allowAdminCommands: true });
+    manager.removeContactMock.mockResolvedValueOnce(false);
+    const res = await client.request(removeFrame(Buffer.alloc(32, 0xcd)));
+    expect(res[0]).toBe(ResponseCodes.Err);
+    expect(res[1]).toBe(ErrorCodes.NotFound);
+  });
+
+  it('refuses RemoveContact in receive-only mode even with admin commands on', async () => {
+    await start({ allowAdminCommands: true });
+    manager.receiveOnlyMock.mockReturnValue(true);
+    const res = await client.request(removeFrame(CONTACT_KEY_BYTES));
+    expect(res[0]).toBe(ResponseCodes.Err);
+    expect(manager.removeContactMock).not.toHaveBeenCalled();
   });
 });
