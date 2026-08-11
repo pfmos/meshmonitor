@@ -161,6 +161,28 @@ export interface ParsedCommand {
   senderTimestamp?: number;
   pubKeyPrefix?: Buffer;
   text?: string;
+  // Contact-mutation fields (AddUpdateContact / RemoveContact).
+  /** Full 32-byte contact public key. */
+  publicKey?: Buffer;
+  /** ADV_TYPE_* of the contact. */
+  contactType?: number;
+  /**
+   * Contact flags byte. Bit 0 is the favourite flag; the upper bits carry the
+   * per-contact telemetry permissions the firmware reads as `flags >> 1`
+   * (see `MyMesh::onContactRequest`). Always treat this as an opaque byte to
+   * round-trip rather than a boolean to rebuild, or the permission bits are
+   * silently cleared.
+   */
+  contactFlags?: number;
+  /** Contact display name (`adv_name`), trimmed at the first NUL. */
+  advName?: string;
+  /**
+   * `lastmod` the app supplied (epoch seconds), when the optional tail is
+   * present. The firmware stamps its own clock when this is absent, and the app
+   * uses the value it reads back as a sync watermark — so it has to advance
+   * whenever the contact record changes, or the app never re-reads contacts.
+   */
+  contactLastMod?: number;
 }
 
 /**
@@ -241,6 +263,34 @@ export function decodeCommand(payload: Buffer): ParsedCommand {
         cmd.senderTimestamp = payload.readUInt32LE(3);
         cmd.text = payload.subarray(7).toString('utf8');
       }
+      break;
+    }
+    case CommandCodes.AddUpdateContact: {
+      // [code][pubKey:32][type:u8][flags:u8][outPathLen:i8][outPath:64][advName:32]
+      // [lastAdvert:u32 LE] then OPTIONAL [advLat:i32][advLon:i32][lastMod:u32].
+      // The firmware accepts anything from 36 bytes up (`len >= 1+32+2+1`) and
+      // reads the optional tail only when present, so mirror that: decode the
+      // fixed head, and leave the rest undefined on a short frame rather than
+      // rejecting a legitimately truncated one.
+      if (payload.length >= 36) {
+        cmd.publicKey = Buffer.from(payload.subarray(1, 33));
+        cmd.contactType = payload[33];
+        cmd.contactFlags = payload[34];
+        if (payload.length >= 132) {
+          cmd.advName = readCString(payload.subarray(100, 132));
+        }
+        // Optional tail: [advLat:4][advLon:4] then [lastMod:4]. The firmware
+        // falls back to its own clock when the app omits lastMod, so mirror
+        // that by leaving this undefined rather than defaulting to 0.
+        if (payload.length >= 148) {
+          cmd.contactLastMod = payload.readUInt32LE(144);
+        }
+      }
+      break;
+    }
+    case CommandCodes.RemoveContact: {
+      // [code][pubKey:32]
+      if (payload.length >= 33) cmd.publicKey = Buffer.from(payload.subarray(1, 33));
       break;
     }
     default:
@@ -1016,6 +1066,16 @@ function writeCString(target: Buffer, offset: number, value: string, maxLength: 
   for (let i = 0; i < maxLength; i++) {
     target[offset + i] = i < maxLength - 1 && i < bytes.length ? bytes[i] : 0;
   }
+}
+
+/**
+ * Read a fixed-width C string, stopping at the first NUL. The firmware pads
+ * these fields with zeros, so decoding the whole slice would carry the padding
+ * into the value.
+ */
+function readCString(field: Buffer): string {
+  const end = field.indexOf(0);
+  return field.subarray(0, end === -1 ? field.length : end).toString('utf8');
 }
 
 /** Clamp a number to the signed-8-bit range (for int8 wire fields). */

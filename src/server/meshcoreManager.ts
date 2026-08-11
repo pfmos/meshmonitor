@@ -506,6 +506,29 @@ export interface MeshCoreContact {
    * route (e.g. "a3,7f,02"). `null` / undefined means OUT_PATH_UNKNOWN.
    */
   outPath?: string | null;
+  /**
+   * Raw contact flags byte as the device reports it. Bit 0 is the firmware's
+   * favourite flag; the upper bits are the per-contact telemetry permissions
+   * it reads as `flags >> 1`. Kept as the opaque byte rather than decoded
+   * booleans so it can be round-tripped back to the device untouched — a
+   * rebuilt byte would silently drop whichever bits we didn't model.
+   *
+   * Undefined until the first contact sync from the device (rows seeded from
+   * the database don't carry it).
+   */
+  flags?: number;
+  /**
+   * The device's `lastmod` for this contact, epoch seconds. Distinct from
+   * `lastAdvert`: it advances on any change to the contact RECORD (a favourite
+   * toggle, a path reset), not just on a fresh advert.
+   *
+   * Companion apps treat it as a sync watermark — the value echoed back in
+   * `EndOfContacts` tells them whether their cached contact list is stale. If
+   * it never advances, an app keeps showing its cached copy no matter what
+   * changed underneath, so this must be carried through rather than
+   * approximated from `lastAdvert`.
+   */
+  lastMod?: number;
 }
 
 /** Sentinel RSSI (dBm) below which a configured `rssiMin` threshold is a no-op. */
@@ -3070,6 +3093,10 @@ class MeshCoreManager extends EventEmitter implements ISourceManager {
             lastSeen: advertMs ?? nowMs,
             outPath: c.out_path ?? null,
             pathLen: c.path_len ?? null,
+            // Carried through so the Virtual Node can report real favourite /
+            // telemetry-permission bits to companion clients instead of zeros.
+            flags: typeof c.flags === 'number' ? c.flags : undefined,
+            lastMod: typeof c.last_mod === 'number' ? c.last_mod : undefined,
           });
         }
         // Mirror every contact to meshcore_nodes so stale stub rows
@@ -4624,6 +4651,55 @@ class MeshCoreManager extends EventEmitter implements ISourceManager {
       return true;
     } catch (error) {
       logger.error('[MeshCore] removeContact threw:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Set the raw flags byte on a device contact (bit 0 = favourite, upper bits =
+   * telemetry permissions). Companion only.
+   *
+   * The byte is written through to the device verbatim rather than reconstructed,
+   * so permission bits this codebase doesn't model survive the round-trip. On
+   * success the in-memory contact is updated and MeshMonitor's own server-side
+   * favourite flag is kept in step, so the web UI and a connected companion app
+   * agree on which contacts are favourites.
+   */
+  async setContactFlags(publicKey: string, flags: number, lastMod?: number): Promise<boolean> {
+    if (this.deviceType !== MeshCoreDeviceType.COMPANION) {
+      logger.warn('[MeshCore] Set-contact-flags requires Companion firmware');
+      return false;
+    }
+    if (!this.connected) return false;
+    try {
+      const response = await this.sendBridgeCommand('set_contact_flags', {
+        public_key: publicKey,
+        flags: flags & 0xff,
+      });
+      if (!response.success) {
+        logger.warn(`[MeshCore] set_contact_flags failed for ${publicKey.substring(0, 16)}…: ${response.error}`);
+        return false;
+      }
+      const contact = this.contacts.get(publicKey);
+      if (contact) {
+        contact.flags = flags & 0xff;
+        // Advance `lastmod` exactly as the firmware does on ADD_UPDATE_CONTACT
+        // (`recipient->lastmod = last_mod`). Without this the contact-sync
+        // watermark never moves, so a connected app keeps serving its cached
+        // list and the favourite only appears after a full reconnect.
+        contact.lastMod = lastMod ?? Math.floor(Date.now() / 1000);
+      }
+      // Mirror the favourite bit into MeshMonitor's own (locally-stored) flag so
+      // the UI's star matches what the app just set on the device.
+      try {
+        await this.setNodeFavorite(publicKey, (flags & 0x01) !== 0);
+      } catch (err) {
+        logger.warn(`[MeshCore:${this.sourceId}] favourite mirror after set_contact_flags failed: ${(err as Error).message}`);
+      }
+      logger.debug(`[MeshCore] Set contact flags 0x${(flags & 0xff).toString(16)} on ${publicKey.substring(0, 16)}…`);
+      return true;
+    } catch (error) {
+      logger.error('[MeshCore] setContactFlags threw:', error);
       return false;
     }
   }

@@ -452,7 +452,19 @@ MeshCore App 3 ┘
 ### What works
 
 - **Identity & device info** — the app connects, shows the node's identity, and reads device/firmware info.
-- **Contacts** — served from the durable per-source contact list (so the app sees the full set even when the live companion read is flaky).
+- **Contacts** — served from the durable per-source contact list (so the app sees the full set even when the live companion read is flaky), including each contact's real flags byte.
+- **Favourites & contact flags** — the app can favourite and unfavourite contacts through the Virtual Node exactly as it does against a directly-connected radio. The flags byte is written through to the physical node and mirrored into MeshMonitor's own favourite flag, so the web UI and every connected app agree.
+
+  Favouriting does **not** require **Allow admin commands** — it changes nothing about the node's configuration and puts nothing on the air. It is still refused in [receive-only mode](#safety-receive-only-mode), since it writes to the device's contact record.
+
+  **Removing** a contact *does* require **Allow admin commands**: it destroys shared state on the one physical node for every other connected client.
+
+  ::: tip Telemetry permissions are preserved
+  Bit 0 of the flags byte is the favourite flag; the upper bits are the firmware's
+  per-contact telemetry permissions. MeshMonitor round-trips the whole byte rather
+  than rebuilding it, so favouriting a contact never clears permissions it doesn't
+  model.
+  :::
 - **Channels & battery** — channel info (including PSK) and the local node's battery level.
 - **Messaging** — incoming channel and direct messages are pushed to the app; outgoing **direct** and **channel** text messages are forwarded to the real node, unless the source is in [receive-only mode](#safety-receive-only-mode).
 - **Channel messages MeshMonitor sends are mirrored to every connected app.** A channel message you send from the MeshMonitor web UI — or that another connected client sends — is pushed to all the *other* connected clients, so each one shows the same conversation. The client that actually sent the message is skipped, because its app already displayed it locally when you hit send.

@@ -1073,9 +1073,17 @@ export class MeshCoreNativeBackend extends EventEmitter {
             adv_name: ct.advName,
             name: ct.advName,
             adv_type: ct.type,
+            // Raw flags byte: bit 0 = favourite, upper bits = telemetry
+            // permissions (`flags >> 1` in the firmware). Forwarded verbatim so
+            // the Virtual Node can report and round-trip it without rebuilding.
+            flags: ct.flags,
             latitude: fixedToDegrees(ct.advLat),
             longitude: fixedToDegrees(ct.advLon),
             last_advert: ct.lastAdvert,
+            // The device's own `lastmod` for this contact. It advances whenever
+            // the record changes (including a favourite toggle), and companion
+            // apps use it as their contact-sync watermark.
+            last_mod: ct.lastMod,
             out_path: outPathHex,
             path_len: pathLen,
           };
@@ -1421,6 +1429,52 @@ export class MeshCoreNativeBackend extends EventEmitter {
           );
         }
         return { ok: true };
+      }
+
+      case 'set_contact_flags': {
+        // Change ONLY the flags byte of an existing contact (CMD_ADD_UPDATE_CONTACT,
+        // opcode 9) — bit 0 is the firmware's favourite flag, the upper bits are
+        // its per-contact telemetry permissions.
+        //
+        // Every other field is read back from the device's own contact record and
+        // passed through untouched. Rebuilding them here would be a silent data
+        // loss: `addOrUpdateContact` rewrites the WHOLE record, so a wrong
+        // out_path or name would overwrite the live one. Same reasoning as the
+        // `set_out_path` case above, which preserves `contact.flags` in mirror.
+        const publicKey = await this.resolvePublicKey(params.public_key as string);
+        if (!publicKey) throw new Error('Set-contact-flags target not found');
+        const flags = Number(params.flags);
+        if (!Number.isInteger(flags) || flags < 0 || flags > 0xff) {
+          throw new Error(`set_contact_flags requires a 0-255 flags byte, got ${params.flags}`);
+        }
+        // Narrowed structurally rather than as `any[]`: meshcore.js ships no
+        // types, and every field below is forwarded straight back to it.
+        const contacts = (await c.getContacts()) as Array<{
+          publicKey: Uint8Array;
+          type: number;
+          flags: number;
+          outPathLen: number;
+          outPath: Uint8Array;
+          advName: string;
+          lastAdvert: number;
+          advLat: number;
+          advLon: number;
+        }>;
+        const target = bytesToHex(publicKey);
+        const contact = contacts.find((ct) => bytesToHex(ct.publicKey) === target);
+        if (!contact) throw new Error('Set-contact-flags target not in device contact list');
+        await c.addOrUpdateContact(
+          contact.publicKey,
+          contact.type,
+          flags,
+          contact.outPathLen,
+          contact.outPath,
+          contact.advName,
+          contact.lastAdvert,
+          contact.advLat,
+          contact.advLon,
+        );
+        return { ok: true, flags };
       }
 
       case 'send_message': {
